@@ -43,6 +43,11 @@ TICKET_ATTACHMENT_HOSTS = {"cdn.discordapp.com", "media.discordapp.net"}
 TICKET_ATTACHMENT_MAX_COUNT = 10
 TICKET_ATTACHMENT_MAX_TOTAL_BYTES = 25 * 1024 * 1024
 TICKET_ATTACHMENT_TIMEOUT_SECONDS = 15
+ADMINISTRATOR_PERMISSION = 1 << 3
+GUILD_AUTHORITY_EVENTS = {
+    "GUILD_CREATE", "GUILD_UPDATE", "GUILD_DELETE",
+    "GUILD_ROLE_CREATE", "GUILD_ROLE_UPDATE", "GUILD_ROLE_DELETE",
+}
 
 
 def is_target_guild_event(data):
@@ -160,6 +165,8 @@ class ForgeBot:
         self.reaction_roles = {}
         self.ticket_message_id = None
         self.education_refresh_started = False
+        self.guild_owner_id = None
+        self.administrator_role_ids = set()
         
         # Anti-spam tracking
         self.message_timestamps = defaultdict(list)  # user_id -> [timestamps]
@@ -675,23 +682,54 @@ class ForgeBot:
     # AUTO-MODERATION
     # ============================================================
     
-    async def handle_message(self, data):
-        if not is_target_guild_event(data):
+    def update_administrator_role(self, role):
+        role_id = role.get("id")
+        permissions = str(role.get("permissions", ""))
+        if not role_id:
+            return
+        if permissions.isascii() and permissions.isdecimal() and int(permissions) & ADMINISTRATOR_PERMISSION:
+            self.administrator_role_ids.add(role_id)
+        else:
+            self.administrator_role_ids.discard(role_id)
+
+    def update_guild_authority(self, event, data):
+        if event in {"GUILD_CREATE", "GUILD_UPDATE", "GUILD_DELETE"}:
+            if data.get("id") != GUILD_ID:
+                return
+            if event == "GUILD_DELETE" or data.get("unavailable"):
+                self.guild_owner_id = None
+                self.administrator_role_ids.clear()
+                return
+            self.guild_owner_id = data.get("owner_id", self.guild_owner_id)
+            if "roles" in data:
+                self.administrator_role_ids.clear()
+                for role in data["roles"]:
+                    self.update_administrator_role(role)
+            if event == "GUILD_CREATE" and self.guild_owner_id and "roles" in data:
+                print("  Discord moderation authority loaded")
             return
 
+        if not is_target_guild_event(data):
+            return
+        if event == "GUILD_ROLE_DELETE":
+            self.administrator_role_ids.discard(data.get("role_id"))
+        elif event in {"GUILD_ROLE_CREATE", "GUILD_ROLE_UPDATE"}:
+            self.update_administrator_role(data.get("role", {}))
+
+    def is_guild_administrator(self, user_id, member_roles):
+        # Discord's permission bit applies regardless of the role's display name.
+        return bool(user_id and (
+            user_id == self.guild_owner_id
+            or self.administrator_role_ids.intersection(member_roles | {GUILD_ID})
+        ))
+
+    async def moderate_message(self, data):
         author = data.get('author', {})
         user_id = author.get('id')
         username = author.get('username', 'Unknown')
         content = data.get('content', '')
         channel_id = data.get('channel_id')
         message_id = data.get('id')
-        member = data.get('member', {})
-        member_roles = set(member.get('roles', []))
-        
-        # Ignore bots
-        if author.get('bot'):
-            return
-        
         content_lower = content.lower().strip()
         
         # --- BLACKLISTED WORDS ---
@@ -699,7 +737,7 @@ class ForgeBot:
             if word in content_lower:
                 await self.api("DELETE", f"/channels/{channel_id}/messages/{message_id}")
                 await self.warn_user(user_id, username, channel_id, "Blacklisted language")
-                return
+                return True
         
         # --- BLOCKED PATTERNS (scam links, invite links, etc) ---
         for pattern in BLOCKED_PATTERNS:
@@ -709,13 +747,18 @@ class ForgeBot:
                 # Check if it's our own invite
                 is_allowed = any(inv in matched_text for inv in ALLOWED_INVITES)
                 if not is_allowed:
+                    mass_mention = matched_text.lower() in {"@everyone", "@here"}
+                    warning = (
+                        "Mass mentions are reserved for server Administrators."
+                        if mass_mention else "Links/invites are not allowed without staff permission."
+                    )
                     await self.api("DELETE", f"/channels/{channel_id}/messages/{message_id}")
                     await self.api("POST", f"/channels/{channel_id}/messages", {
-                        "content": f"<@{user_id}> Links/invites are not allowed without staff permission.",
+                        "content": f"<@{user_id}> {warning}",
                     })
-                    await self.log("🔗 Link Blocked", 
+                    await self.log("📣 Mass Mention Blocked" if mass_mention else "🔗 Link Blocked",
                         f"**{username}** in <#{channel_id}>:\n`{content[:200]}`", 0xE67E22)
-                    return
+                    return True
         
         # --- SPAM DETECTION ---
         now = time.time()
@@ -727,7 +770,7 @@ class ForgeBot:
         if len(self.message_timestamps[user_id]) >= SPAM_THRESHOLD:
             await self.mute_user(user_id, username, channel_id, SPAM_MUTE_DURATION, "Spam detected")
             self.message_timestamps[user_id] = []
-            return
+            return True
         
         # --- CAPS LOCK DETECTION (>80% caps, >20 chars) ---
         if len(content) > 20:
@@ -736,6 +779,23 @@ class ForgeBot:
                 await self.api("POST", f"/channels/{channel_id}/messages", {
                     "content": f"<@{user_id}> Easy on the caps lock 😅"
                 })
+        return False
+
+    async def handle_message(self, data):
+        if not is_target_guild_event(data):
+            return
+
+        author = data.get('author', {})
+        if author.get('bot'):
+            return
+
+        user_id = author.get('id')
+        username = author.get('username', 'Unknown')
+        content_lower = data.get('content', '').lower().strip()
+        channel_id = data.get('channel_id')
+        member_roles = set(data.get('member', {}).get('roles', []))
+        if not self.is_guild_administrator(user_id, member_roles) and await self.moderate_message(data):
+            return
 
         # --- TICKET STAFF RELAY (hide admin identity) ---
         if member_roles & STAFF_ROLES and content_lower not in TICKET_CLOSE_COMMANDS:
@@ -904,6 +964,8 @@ class ForgeBot:
             try:
                 async with self.session.ws_connect(GATEWAY_URL) as ws:
                     self.ws = ws
+                    self.guild_owner_id = None
+                    self.administrator_role_ids.clear()
                     
                     msg = await ws.receive_json()
                     self.heartbeat_interval = msg['d']['heartbeat_interval']
@@ -946,6 +1008,8 @@ class ForgeBot:
                                         self.education_refresh_started = True
                                         asyncio.create_task(self.run_education_upgrade())
                                     print("  ✅ Ready!")
+                                elif event in GUILD_AUTHORITY_EVENTS:
+                                    self.update_guild_authority(event, d)
                                 elif event in TARGET_GUILD_EVENTS and not is_target_guild_event(d):
                                     continue
                                 elif event == 'MESSAGE_REACTION_ADD':
