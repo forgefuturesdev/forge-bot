@@ -39,6 +39,90 @@ def staff_message(**overrides):
 
 
 class BotSecurityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_guild_owner_and_administrator_skip_automatic_message_blocks(self):
+        forge_bot = bot.ForgeBot()
+        forge_bot.api = AsyncMock()
+        forge_bot.update_guild_authority("GUILD_CREATE", {
+            "id": bot.GUILD_ID,
+            "owner_id": "owner",
+            "roles": [{"id": "operations", "name": "Operations", "permissions": "8"}],
+        })
+
+        for user_id, role_ids in [("owner", []), ("administrator", ["operations"])]:
+            for content in ("@everyone Guide is live", "@here Guide is live", "free nitro",
+                            "discord.gg/example", "CHECK THIS GUIDE AND SEND ME A MESSAGE"):
+                await forge_bot.handle_message(staff_message(
+                    content=content,
+                    author={"id": user_id},
+                    member={"roles": role_ids},
+                ))
+
+        forge_bot.api.assert_not_awaited()
+        self.assertFalse(forge_bot.message_timestamps)
+        self.assertFalse(forge_bot.warned_users)
+
+    async def test_role_name_and_events_from_other_servers_do_not_bypass_moderation(self):
+        forge_bot = bot.ForgeBot()
+        forge_bot.api = AsyncMock()
+        forge_bot.log = AsyncMock()
+        forge_bot.update_guild_authority("GUILD_CREATE", {
+            "id": bot.GUILD_ID,
+            "owner_id": "owner",
+            "roles": [{"id": "name-only", "name": "Administrator", "permissions": "16"}],
+        })
+        forge_bot.update_guild_authority("GUILD_ROLE_UPDATE", {
+            "guild_id": "another-guild",
+            "role": {"id": "name-only", "permissions": "8"},
+        })
+        forge_bot.update_guild_authority("GUILD_CREATE", {
+            "id": "another-guild", "owner_id": "staff-1", "roles": [],
+        })
+
+        await forge_bot.handle_message(staff_message(
+            content="@everyone Guide is live",
+            member={"roles": ["name-only"]},
+        ))
+
+        calls = forge_bot.api.await_args_list
+        self.assertEqual(calls[0].args, ("DELETE", "/channels/ticket-thread/messages/original-message"))
+        self.assertIn("Mass mentions are reserved", calls[1].args[2]["content"])
+        self.assertIn("Mass Mention Blocked", forge_bot.log.await_args.args[0])
+
+    async def test_members_still_have_spam_and_link_checks(self):
+        forge_bot = bot.ForgeBot()
+        forge_bot.api = AsyncMock()
+        forge_bot.log = AsyncMock()
+        forge_bot.mute_user = AsyncMock()
+        member = {"roles": []}
+        await forge_bot.handle_message(staff_message(content="discord.gg/example", member=member))
+        self.assertIn("Links/invites", forge_bot.api.await_args_list[-1].args[2]["content"])
+
+        for _ in range(bot.SPAM_THRESHOLD):
+            await forge_bot.handle_message(staff_message(content="Regular message", member=member))
+        forge_bot.mute_user.assert_awaited_once_with(
+            "staff-1", "Joe", "ticket-thread", bot.SPAM_MUTE_DURATION, "Spam detected",
+        )
+
+    def test_live_guild_role_updates_and_deletion_revoke_the_exemption(self):
+        forge_bot = bot.ForgeBot()
+        forge_bot.update_guild_authority("GUILD_CREATE", {"id": bot.GUILD_ID, "owner_id": "owner", "roles": []})
+        new_role = {"guild_id": bot.GUILD_ID, "role": {"id": "admin-role", "permissions": "24"}}
+        self.assertFalse(forge_bot.is_guild_administrator("member", {"admin-role"}))
+        forge_bot.update_guild_authority("GUILD_ROLE_CREATE", new_role)
+        self.assertTrue(forge_bot.is_guild_administrator("member", {"admin-role"}))
+        forge_bot.update_guild_authority("GUILD_ROLE_UPDATE", {
+            "guild_id": bot.GUILD_ID, "role": {"id": "admin-role", "permissions": "16"},
+        })
+        self.assertFalse(forge_bot.is_guild_administrator("member", {"admin-role"}))
+        forge_bot.update_guild_authority("GUILD_ROLE_UPDATE", new_role)
+        forge_bot.update_guild_authority("GUILD_ROLE_DELETE", {"guild_id": bot.GUILD_ID, "role_id": "admin-role"})
+        self.assertFalse(forge_bot.is_guild_administrator("member", {"admin-role"}))
+        forge_bot.update_guild_authority("GUILD_UPDATE", {"id": bot.GUILD_ID, "owner_id": "new-owner"})
+        self.assertFalse(forge_bot.is_guild_administrator("owner", set()))
+        self.assertTrue(forge_bot.is_guild_administrator("new-owner", set()))
+        forge_bot.update_guild_authority("GUILD_DELETE", {"id": bot.GUILD_ID, "unavailable": True})
+        self.assertFalse(forge_bot.is_guild_administrator("new-owner", set()))
+
     async def test_direct_message_is_ignored_before_moderation(self):
         forge_bot = bot.ForgeBot()
         forge_bot.api = AsyncMock()
